@@ -5,6 +5,9 @@
 *.png binary
 *.webp binary
 *.apk binary
+*.aab binary
+*.jks binary
+*.keystore binary
 *.wav binary
 *.pcm binary
 *.7z binary

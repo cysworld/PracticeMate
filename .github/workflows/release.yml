@@ -1,0 +1,165 @@
+name: Build and publish Android release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag to build and publish, for example v0.2.0
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build signed Android release
+    runs-on: ubuntu-latest
+    env:
+      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+
+    steps:
+      - name: Check out release tag
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Install Android SDK packages
+        run: sdkmanager "platforms;android-36" "build-tools;36.0.0"
+
+      - name: Validate release version
+        shell: bash
+        run: |
+          version_name="$(./gradlew --no-daemon -q :app:printVersionName | tail -n 1)"
+          expected_tag="v${version_name}"
+          if [[ "$RELEASE_TAG" != "$expected_tag" ]]; then
+            echo "Release tag $RELEASE_TAG does not match app version $version_name." >&2
+            exit 1
+          fi
+          echo "RELEASE_VERSION=$version_name" >> "$GITHUB_ENV"
+
+      - name: Restore release signing key
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.PRACTICEMATE_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.PRACTICEMATE_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.PRACTICEMATE_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.PRACTICEMATE_KEY_PASSWORD }}
+        run: |
+          : "${KEYSTORE_BASE64:?Missing PRACTICEMATE_KEYSTORE_BASE64 secret}"
+          : "${KEYSTORE_PASSWORD:?Missing PRACTICEMATE_KEYSTORE_PASSWORD secret}"
+          : "${KEY_ALIAS:?Missing PRACTICEMATE_KEY_ALIAS secret}"
+          : "${KEY_PASSWORD:?Missing PRACTICEMATE_KEY_PASSWORD secret}"
+          keystore_path="$RUNNER_TEMP/practicemate-release.jks"
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$keystore_path"
+          chmod 600 "$keystore_path"
+          echo "PRACTICEMATE_KEYSTORE_PATH=$keystore_path" >> "$GITHUB_ENV"
+
+      - name: Test, lint and build signed packages
+        env:
+          PRACTICEMATE_KEYSTORE_PASSWORD: ${{ secrets.PRACTICEMATE_KEYSTORE_PASSWORD }}
+          PRACTICEMATE_KEY_ALIAS: ${{ secrets.PRACTICEMATE_KEY_ALIAS }}
+          PRACTICEMATE_KEY_PASSWORD: ${{ secrets.PRACTICEMATE_KEY_PASSWORD }}
+        run: ./gradlew --no-daemon test lintRelease assembleRelease bundleRelease
+
+      - name: Verify and prepare release files
+        shell: bash
+        env:
+          EXPECTED_CERT_SHA256: ${{ vars.PRACTICEMATE_CERT_SHA256 }}
+        run: |
+          apk_source="app/build/outputs/apk/release/app-release.apk"
+          aab_source="app/build/outputs/bundle/release/app-release.aab"
+          test -f "$apk_source"
+          test -f "$aab_source"
+
+          mkdir -p release
+          apk_file="release/PracticeMate-v${RELEASE_VERSION}.apk"
+          aab_file="release/PracticeMate-v${RELEASE_VERSION}.aab"
+          cp "$apk_source" "$apk_file"
+          cp "$aab_source" "$aab_file"
+
+          apksigner="$ANDROID_HOME/build-tools/36.0.0/apksigner"
+          verification="$($apksigner verify --verbose --print-certs "$apk_file")"
+          printf '%s\n' "$verification"
+
+          actual_cert="$(printf '%s\n' "$verification" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -n 1 | tr '[:upper:]' '[:lower:]' | tr -d ':[:space:]')"
+          expected_cert="$(printf '%s' "$EXPECTED_CERT_SHA256" | tr '[:upper:]' '[:lower:]' | tr -d ':[:space:]')"
+          if [[ -z "$expected_cert" || "$actual_cert" != "$expected_cert" ]]; then
+            echo "APK signing certificate does not match PRACTICEMATE_CERT_SHA256." >&2
+            exit 1
+          fi
+
+          if ! jarsigner -verify "$aab_file" > release/aab-verification.log 2>&1; then
+            cat release/aab-verification.log
+            exit 1
+          fi
+          rm release/aab-verification.log
+
+          aab_certificate="$(keytool -J-Duser.language=en -printcert -jarfile "$aab_file")"
+          aab_cert="$(printf '%s\n' "$aab_certificate" | sed -n 's/^[[:space:]]*SHA256: //p' | head -n 1 | tr '[:upper:]' '[:lower:]' | tr -d ':[:space:]')"
+          if [[ "$aab_cert" != "$expected_cert" ]]; then
+            echo "AAB signing certificate does not match PRACTICEMATE_CERT_SHA256." >&2
+            exit 1
+          fi
+
+          (cd release && sha256sum *.apk *.aab > SHA256SUMS.txt)
+
+      - name: Store workflow artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: PracticeMate-${{ env.RELEASE_TAG }}
+          path: release/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          apk="release/PracticeMate-v${RELEASE_VERSION}.apk"
+          aab="release/PracticeMate-v${RELEASE_VERSION}.aab"
+          sums="release/SHA256SUMS.txt"
+
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" \
+              "$apk#Android 安装包（正式签名）" \
+              "$aab#Android App Bundle（正式签名）" \
+              "$sums#SHA-256 校验文件" \
+              --repo "$GITHUB_REPOSITORY" \
+              --clobber
+            gh release edit "$RELEASE_TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "练琴吧 ${RELEASE_VERSION}" \
+              --draft=false \
+              --prerelease=false \
+              --latest \
+              --verify-tag
+          else
+            gh release create "$RELEASE_TAG" \
+              "$apk#Android 安装包（正式签名）" \
+              "$aab#Android App Bundle（正式签名）" \
+              "$sums#SHA-256 校验文件" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "练琴吧 ${RELEASE_VERSION}" \
+              --generate-notes \
+              --latest \
+              --verify-tag
+          fi

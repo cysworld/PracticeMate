@@ -16,6 +16,10 @@
 
 校音器的音频只在设备上实时处理，不会保存录音，也不会上传数据。应用当前不申请网络权限。
 
+## 下载
+
+正式安装包可从 [GitHub Releases](https://github.com/cysworld/PracticeMate/releases/latest) 下载。安装包支持 Android 8.0（API 26）及以上版本。
+
 ## 开发环境
 
 - Android Studio
@@ -33,6 +37,8 @@
 ```text
 app/build/outputs/apk/debug/app-debug.apk
 ```
+
+正式发布使用固定的项目签名密钥，并由 GitHub Actions 自动完成测试、构建、签名校验和 Release 上传。维护说明见 [docs/RELEASING.md](docs/RELEASING.md)。
 
 ## 项目结构
 
